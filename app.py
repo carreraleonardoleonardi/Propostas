@@ -2,7 +2,6 @@
 # app.py — ponto de entrada do sistema
 # =========================================================
 
-import unicodedata
 import streamlit as st
 import datetime
 import json
@@ -52,8 +51,8 @@ from pages.comparativo import render as render_comparativo
 from pages.estoque import render as render_estoque
 from pages.gestao_veiculos import render as render_gestao_veiculos
 from pages.controle_usados import render as render_controle_usados
-from pages.metas import render as render_metas, metas_tem_acesso
-from pages.documentacao import render as render_documentacao
+# Funcionalidade "Documentação/Criptografia" DESATIVADA.
+# from pages.documentacao import render as render_documentacao
 
 
 # =========================================================
@@ -378,39 +377,6 @@ def obter_validade_planos(planos):
 
 
 # =========================================================
-# FILTRO: mostra no card só as ofertas válidas
-# (tudo que for diferente de "Não disponível")
-# =========================================================
-
-def _oferta_indisponivel(valor) -> bool:
-    txt = unicodedata.normalize("NFKD", str(valor or "")).encode("ascii", "ignore").decode()
-    return "nao disponivel" in " ".join(txt.lower().split())
-
-
-def filtrar_planos_disponiveis(planos):
-    """Remove as linhas 'Não disponível' e os prazos que ficarem sem nenhuma oferta.
-    'Sob consulta' e valores em R$ continuam. A data de validade é preservada."""
-    if not planos:
-        return planos
-
-    validade = obter_validade_planos(planos)
-    filtrados = {}
-
-    for prazo, itens in planos.items():
-        mantidos = []
-        for item in (itens or []):
-            if _oferta_indisponivel(item.get("valor", "")):
-                continue
-            if validade and not item.get("validoAte"):
-                item = {**item, "validoAte": validade}
-            mantidos.append(item)
-        if mantidos:
-            filtrados[prazo] = mantidos
-
-    return filtrados
-
-
-# =========================================================
 # CARD HTML
 # =========================================================
 
@@ -421,8 +387,6 @@ def gerar_card_plano_html(
     segmento="",
     versao=""
 ):
-
-    planos = filtrar_planos_disponiveis(planos)
 
     # -----------------------------------------------------
     # NOVA REGRA:
@@ -869,8 +833,6 @@ def gerar_card_png(
     segmento="",
     versao=""
 ):
-
-    planos = filtrar_planos_disponiveis(planos)
 
     S = 1.636
 
@@ -1376,9 +1338,7 @@ def gerar_card_png(
     else:
 
         texto_validade = (
-            "Os valores exibidos são meramente informativos e podem ser alterados a qualquer momento pela locadora, sem aviso prévio.\n"
-            "Não somos responsáveis pela precificação, disponibilidade ou manutenção das condições aqui apresentadas.\n"
-            "As condições vigentes serão confirmadas no ato da contratação."
+            "A cor escolhida pode alterar o preço."
         )
 
 
@@ -1824,8 +1784,7 @@ _TODAS_ABAS = [
     "🚘 Estoque",
     "🚙 Controle Usados",
     "📅 Agenda de Entregas",
-    "🎯 Metas",
-    "🔒 Documentação/Criptografia",
+    # "🔒 Documentação/Criptografia",  # desativada
     "👥 Usuários",
     "🛠️ Gerenciamento"
 ]
@@ -1834,7 +1793,7 @@ _TODAS_ABAS = [
 _abas_render = [
     a
     for a in _TODAS_ABAS
-    if a in abas_permitidas() or (a == "🎯 Metas" and metas_tem_acesso())
+    if a in abas_permitidas()
 ]
 
 
@@ -1901,16 +1860,6 @@ elif _aba_ativa == "📅 Agenda de Entregas":
     # da gestão de veículos
 
     render_gestao_veiculos()
-
-
-elif _aba_ativa == "🎯 Metas":
-
-    render_metas()
-
-
-elif _aba_ativa == "🔒 Documentação/Criptografia":
-
-    render_documentacao()
 
 
 elif _aba_ativa == "👥 Usuários":
