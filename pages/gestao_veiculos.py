@@ -70,6 +70,7 @@ GV_COLUNAS      = [
     "transporte_solicitado","condicao",
     "valor_referencia","margem_venda","margem_entrega",
     "comissao_carrera","comissao_vendedor",
+    "telefone",
 ]
 
 STATUS_CORES = {
@@ -1391,6 +1392,7 @@ def render():
                             stc    = st.selectbox("Status Inicial", GV_STATUS_LIST)
                         with o2:
                             clic   = st.text_input("Cliente")
+                            telefone = st.text_input("Telefone", placeholder="(11) 99999-9999")
                             pedido = st.text_input("Nº Pedido")
                             localc = st.text_input("Local Atual")
                         with o3:
@@ -1446,6 +1448,7 @@ def render():
                                     cond,  # condicao
                                     valor_ref, mg_venda, mg_entrega,
                                     com_carrera, com_vendedor,
+                                    telefone,
                                 ]
                                 pg = st.progress(0, "Salvando..."); pg.progress(70, "Enviando...")
                                 if gv_enviar({"aba": "veiculos", "acao": "inserir", "linha": nl}):
@@ -1471,6 +1474,7 @@ def render():
                             "LOCAL ATUAL","DATA CHEGADA","DATA ENTREGA","HORA ENTREGA",
                             "ENTREGADOR","AVARIA","OBS AVARIA","LOJA ENTREGA",
                             "VALOR REFERENCIA","MARGEM VENDA","MARGEM ENTREGA",
+                            "TELEFONE",
                     ]
                     try:
                         import openpyxl
@@ -1532,6 +1536,7 @@ def render():
                                     "VALOR REFERENCIA": ["VALOR REFERENCIA","VALOR_REFERENCIA","valor_referencia","Valor Referência","VALOR REFERÊNCIA"],
                                     "MARGEM VENDA":     ["MARGEM VENDA","MARGEM_VENDA","margem_venda","Margem Venda"],
                                     "MARGEM ENTREGA":   ["MARGEM ENTREGA","MARGEM_ENTREGA","margem_entrega","Margem Entrega"],
+                                    "TELEFONE":         ["TELEFONE","telefone","Telefone","CELULAR","Celular"],
                                 }
                                 errs = 0; dps = []
                                 pg2 = st.progress(0, "Importando...")
@@ -1591,6 +1596,7 @@ def render():
                                         g("CONDICAO") if g("CONDICAO") in GV_CONDICOES else "",  # condicao
                                         _imp_valor_ref, _imp_mg_venda, _imp_mg_entrega,
                                         _imp_com_carrera, _imp_com_vendedor,
+                                        g("TELEFONE"),      # telefone
                                     ]
                                     if not gv_enviar({"aba":"veiculos","acao":"inserir","linha":nl}):
                                         errs += 1
@@ -1823,6 +1829,7 @@ def render():
                                     index=_op_eco.index(_val_eco) if _val_eco in _op_eco else 0)
                             with o2:
                                 ecl  = st.text_input("Cliente",     value=sv(vm,"cliente")     if sv(vm,"cliente")    !="—" else "")
+                                etel = st.text_input("Telefone",    value=sv(vm,"telefone")    if sv(vm,"telefone")   !="—" else "")
                                 epe  = st.text_input("Nº Pedido",   value=sv(vm,"pedido")      if sv(vm,"pedido")     !="—" else "")
                             with o3:
                                 elo  = st.text_input("Local Atual", value=sv(vm,"local_atual") if sv(vm,"local_atual")!="—" else "")
@@ -1887,6 +1894,7 @@ def render():
                                     ("locadora",    eloc),
                                     ("consultor",   eco),
                                     ("cliente",     ecl),
+                                    ("telefone",    etel),
                                     ("pedido",      epe),
                                     ("local_atual", elo),
                                     ("loja_entrega",elj),
@@ -2039,7 +2047,8 @@ def render():
                             ("🏢 Operacional", [
                                 ("Status", sv(vm,"status")),         ("Locadora", sv(vm,"locadora")),
                                 ("Consultor", sv(vm,"consultor")),   ("Cliente", sv(vm,"cliente")),
-                                ("Pedido", sv(vm,"pedido")),         ("Local Atual", sv(vm,"local_atual")),
+                                ("Telefone", sv(vm,"telefone")),     ("Pedido", sv(vm,"pedido")),
+                                ("Local Atual", sv(vm,"local_atual")),
                                 ("Avaria", sv(vm,"avaria")),         ("Obs. Avaria", sv(vm,"obs_avaria")),
                             ]),
                             ("📅 Datas", [

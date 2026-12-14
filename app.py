@@ -6,6 +6,7 @@ import streamlit as st
 import datetime
 import json
 import os
+import unicodedata
 from io import BytesIO
 from PIL import Image, ImageDraw, ImageFont
 import requests
@@ -380,6 +381,47 @@ def obter_validade_planos(planos):
 # CARD HTML
 # =========================================================
 
+def _valor_disponivel(valor):
+    """False para vazio ou 'Não disponível' / 'Indisponível' (sem acento, maiúscula/minúscula)."""
+
+    s = unicodedata.normalize(
+        "NFKD",
+        str(valor or "")
+    ).encode(
+        "ascii",
+        "ignore"
+    ).decode().strip().lower()
+
+    if s in ("", "nan", "none", "-", "n/a", "nd"):
+        return False
+
+    if "indisponivel" in s or "nao disponivel" in s:
+        return False
+
+    return True
+
+
+def filtrar_planos_disponiveis(planos):
+    """
+    Remove dos planos os itens sem preço ('Não disponível') e
+    as colunas (prazos) que ficarem sem nenhum item disponível.
+    """
+
+    filtrado = {}
+
+    for prazo, itens in (planos or {}).items():
+
+        validos = [
+            i for i in itens
+            if _valor_disponivel(i.get("valor", ""))
+        ]
+
+        if validos:
+            filtrado[prazo] = validos
+
+    return filtrado
+
+
 def gerar_card_plano_html(
     modelo,
     planos,
@@ -387,6 +429,9 @@ def gerar_card_plano_html(
     segmento="",
     versao=""
 ):
+
+    # Não exibe "Não disponível"
+    planos = filtrar_planos_disponiveis(planos)
 
     # -----------------------------------------------------
     # NOVA REGRA:
@@ -833,6 +878,10 @@ def gerar_card_png(
     segmento="",
     versao=""
 ):
+
+    # Não exibe "Não disponível": tira os itens sem preço e
+    # as colunas sem nenhum preço (antes de calcular o layout)
+    planos = filtrar_planos_disponiveis(planos)
 
     S = 1.636
 
