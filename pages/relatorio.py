@@ -15,7 +15,7 @@ import streamlit as st
 import gspread
 from google.oauth2.service_account import Credentials
 
-from pages.performance_bd import render as render_performance_bd
+from pages.performance_bases import render as render_performance_bases
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -484,22 +484,20 @@ def _gravar_manual(dados: dict) -> bool:
 # RENDER
 # ══════════════════════════════════════════════════════════════════════════════
 def render():
-    autenticado  = st.session_state.get("auth_tipo","") == "Staff"
-    is_parceiro  = st.session_state.get("auth_tipo","") == "Parceiro"
+    _tipo        = str(st.session_state.get("auth_tipo","") or "").strip().lower()
+    autenticado  = "staff" in _tipo or _tipo in {"admin", "administrador"}
+    is_parceiro  = "parceiro" in _tipo
     pode_editar  = autenticado and st.session_state.get("auth_nome","") not in {
         "Andrea Bettega Pereira da Costa","Raymond Jose Duque Bello"}
 
     LOCADORA_PARCEIRO = "GM Fleet"
 
-    # ── Seletor de área ──────────────────────────────────────────────────────
-    area = st.radio(
-        "Área",
-        ["📈 Indicadores (Azure)", "📊 Relatório Consolidado (Sheets)"],
-        horizontal=True, label_visibility="collapsed", key="rel_area",
-    )
-    if area == "📈 Indicadores (Azure)":
-        render_performance_bd()
+    # ── Área única: Indicadores (Bases) ──────────────────────────────────────
+    if is_parceiro:
+        st.info("Esta área não está disponível para o seu perfil.")
         return
+    render_performance_bases(pode_editar=pode_editar)
+    return
 
     st.markdown(CSS, unsafe_allow_html=True)
 
