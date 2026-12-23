@@ -9,6 +9,7 @@ Indicadores a partir de bases anexadas (Salesforce + Sign & Drive) cruzadas com 
 
 import io
 import re
+import json
 import hashlib
 import datetime
 from datetime import date, timedelta, timezone
@@ -290,6 +291,27 @@ def _email_servico() -> str:
         return ""
 
 
+def _usa_webhook() -> bool:
+    return bool(_secret("PB_WEBHOOK_URL"))
+
+
+def _chamar_webhook(payload: dict) -> dict:
+    """Fala com o Apps Script publicado como app da Web (mesmo padrão do estoque)."""
+    import requests
+    corpo = dict(payload, token=str(_secret("PB_WEBHOOK_TOKEN")))
+    r = requests.post(str(_secret("PB_WEBHOOK_URL")), data=json.dumps(corpo),
+                      headers={"Content-Type": "text/plain;charset=utf-8"}, timeout=180)
+    r.raise_for_status()
+    try:
+        j = r.json()
+    except Exception:
+        raise RuntimeError("o Apps Script não respondeu JSON (confira se a implantação está como "
+                           "'Qualquer pessoa' e se a URL termina em /exec)")
+    if not j.get("ok"):
+        raise RuntimeError(j.get("erro", "erro no Apps Script"))
+    return j
+
+
 def _id_planilha(aba: str) -> str:
     if aba == ABA_LOG:
         aba = ABA_SF
@@ -312,6 +334,11 @@ def _ws_ou_cria(sh, nome: str, linhas: int = 100, cols: int = 5):
 
 @st.cache_data(ttl=300, show_spinner=False)
 def _ler_aba(nome: str) -> pd.DataFrame:
+    if _usa_webhook():
+        vals = _chamar_webhook({"acao": "ler", "aba": nome}).get("valores", [])
+        if not vals:
+            return pd.DataFrame()
+        return pd.DataFrame(vals[1:], columns=vals[0])
     import gspread
     sh = _gc().open_by_key(_id_planilha(nome))
     try:
@@ -325,8 +352,12 @@ def _ler_aba(nome: str) -> pd.DataFrame:
 
 
 def _gravar_aba(nome: str, df: pd.DataFrame):
-    sh = _gc().open_by_key(_id_planilha(nome))
     mat = [list(df.columns)] + df.fillna("").astype(str).values.tolist()
+    if _usa_webhook():
+        _chamar_webhook({"acao": "gravar", "aba": nome, "valores": mat})
+        _ler_aba.clear()
+        return
+    sh = _gc().open_by_key(_id_planilha(nome))
     ws = _ws_ou_cria(sh, nome, len(mat) + 10, len(df.columns))
     ws.clear()
     ws.resize(rows=max(len(mat), 2), cols=max(len(df.columns), 1))
@@ -338,17 +369,28 @@ def _gravar_aba(nome: str, df: pd.DataFrame):
 def _registrar_log(base: str, linhas: int, modo: str):
     """Anota quem subiu o quê e quando. Falha aqui não pode derrubar o upload."""
     try:
+        agora = datetime.datetime.now(timezone(timedelta(hours=-3))).strftime("%d/%m/%Y %H:%M")
+        linha = [agora, st.session_state.get("auth_nome", "Sistema"), base, linhas, modo]
+        if _usa_webhook():
+            _chamar_webhook({"acao": "log", "aba": ABA_LOG, "linha": linha})
+            return
         sh = _gc().open_by_key(_id_planilha(ABA_LOG))
         ws = _ws_ou_cria(sh, ABA_LOG, 200, 5)
         if not ws.get_all_values():
             ws.append_row(["data_hora", "usuario", "base", "linhas", "modo"])
-        agora = datetime.datetime.now(timezone(timedelta(hours=-3))).strftime("%d/%m/%Y %H:%M")
-        ws.append_row([agora, st.session_state.get("auth_nome", "Sistema"), base, linhas, modo])
+        ws.append_row(linha)
     except Exception:
         pass
 
 
 def _msg_acesso(e: Exception) -> str:
+    if _usa_webhook():
+        return (f"Não consegui falar com o Apps Script das bases ({type(e).__name__}). Confira PB_WEBHOOK_URL e "
+                "PB_WEBHOOK_TOKEN nos Secrets e se a implantação está como 'Qualquer pessoa'.")
+    if "PEM" in str(e) or isinstance(e, (ValueError, KeyError)):
+        return ("A credencial da conta de serviço do Google nos Secrets (`gcp_service_account`) está inválida ou "
+                "incompleta (a `private_key` não é uma chave real). Configure o Apps Script das bases "
+                "(`PB_WEBHOOK_URL` e `PB_WEBHOOK_TOKEN`) ou coloque a credencial verdadeira.")
     email = _email_servico() or "a conta de serviço (client_email dos Secrets)"
     return (f"Não consegui acessar a planilha das bases ({type(e).__name__}). "
             f"Confira se as planilhas **Salesforce** e **LM SD** estão compartilhadas como **Editor** com `{email}`.")
@@ -672,6 +714,11 @@ def funil_propostas(cr: pd.DataFrame) -> dict:
     }
 
 
+def var_pct_txt(a, b) -> str:
+    v = variacao(int(a), int(b))
+    return "-" if v is None else f"{v:+.0f}%"
+
+
 def _pct(a, b) -> str:
     return f"{a / b * 100:.0f}%" if b else "—"
 
@@ -821,9 +868,199 @@ def _secao(txt):
 
 
 def _aviso_sem_planilha():
+    if _usa_webhook():
+        st.info("📌 As bases ficam guardadas nas planilhas **Salesforce** e **LM SD**, gravadas pelo Apps Script das bases.")
+        return
     email = _email_servico() or "a conta de serviço (client_email dos Secrets)"
     st.info("📌 As bases ficam guardadas nas planilhas **Salesforce** e **LM SD**, no Google Sheets. "
             f"Elas precisam estar compartilhadas como **Editor** com `{email}`.")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# ANÁLISES COMPLEMENTARES
+# ══════════════════════════════════════════════════════════════════════════════
+DIAS_SEMANA = ["Seg", "Ter", "Qua", "Qui", "Sex", "Sáb", "Dom"]
+BINS_DIAS = [-10**6, 0, 3, 7, 15, 30, 60, 10**6]
+ROT_DIAS = ["0 dia", "1–3 dias", "4–7 dias", "8–15 dias", "16–30 dias", "31–60 dias", "mais de 60"]
+
+
+def preparar_conc(sf: pd.DataFrame, est: pd.DataFrame, ref: date) -> pd.DataFrame:
+    """Salesforce x estoque com colunas de apoio: data, carros, entregue, idade em dias."""
+    c = conciliar_sf_estoque(sf, est)
+    if c.empty:
+        return c
+    c = c.copy()
+    c["_d"] = _datas_sf(c)
+    c["_q"] = pd.to_numeric(c["qtd_veiculos"], errors="coerce").fillna(1).astype(int)
+    c["_entregue"] = (c["fase"] == "Entregue") | (c["situacao"] == "Entregue")
+    c["_dias"] = c["_d"].map(lambda d: (ref - d).days if pd.notna(d) else None)
+    return c
+
+
+def contratos_sem_entrega(c: pd.DataFrame, min_dias: int, janela_dias: int) -> pd.DataFrame:
+    if c.empty:
+        return c
+    m = (~c["_entregue"]) & c["_d"].notna()
+    m &= c["_dias"].map(lambda x: x is not None and min_dias <= x <= janela_dias)
+    return c[m].sort_values("_dias", ascending=False)
+
+
+def faixas_dias(s: pd.Series) -> pd.Series:
+    s = pd.Series(s).dropna()
+    return (pd.cut(s, bins=BINS_DIAS, labels=ROT_DIAS).value_counts()
+            .reindex(ROT_DIAS).fillna(0).astype(int))
+
+
+def resumo_dias(s: pd.Series):
+    s = pd.Series(s).dropna()
+    if s.empty:
+        return 0, None, None, None
+    return len(s), float(s.mean()), float(s.median()), float(s.quantile(0.9))
+
+
+def tempo_assinatura_entrega(c: pd.DataFrame, ini, fim) -> pd.DataFrame:
+    """Dias entre a assinatura (Salesforce) e a entrega (estoque), para entregas no período."""
+    if c.empty or "data_entrega" not in c.columns:
+        return pd.DataFrame()
+    x = c[(c["entregues"].fillna(0) > 0) & c["data_entrega"].notna() & c["_d"].notna()].copy()
+    if x.empty:
+        return x
+    ent = pd.to_datetime(x["data_entrega"]).dt.date
+    if ini is not None:
+        x = x[(ent >= ini) & (ent <= fim)]
+        ent = ent[x.index]
+    x["_ent"] = ent
+    x["dias"] = [(e - d).days for e, d in zip(x["_ent"], x["_d"])]
+    return x
+
+
+def taxa_entrega_vendedor(c: pd.DataFrame, ini, fim) -> pd.DataFrame:
+    if c.empty:
+        return pd.DataFrame()
+    x = c[c["_d"].notna()].copy()
+    if ini is not None:
+        x = x[(x["_d"] >= ini) & (x["_d"] <= fim)]
+    if x.empty:
+        return pd.DataFrame()
+    nomes = _nome_exibicao(c["proprietario"])
+    x["_k"] = x["proprietario"].map(_chave_nome)
+    x["_qe"] = x["_q"].where(x["_entregue"], 0)
+    g = x.groupby("_k").agg(carros=("_q", "sum"), entregues=("_qe", "sum"), contratos=("_q", "size"))
+    g["pendentes"] = g["carros"] - g["entregues"]
+    g["taxa"] = g.apply(lambda r: f"{r['entregues'] / r['carros'] * 100:.0f}%" if r["carros"] else "-", axis=1)
+    g["vendedor"] = [nomes.get(k, "(sem vendedor)") if k else "(sem vendedor)" for k in g.index]
+    g = g.sort_values(["carros", "entregues"], ascending=False).reset_index(drop=True)
+    g.insert(0, "#", range(1, len(g) + 1))
+    return g[["#", "vendedor", "carros", "entregues", "pendentes", "taxa"]].astype({"carros": int, "entregues": int, "pendentes": int})
+
+
+def evolucao_12_meses(sf: pd.DataFrame, est: pd.DataFrame, ref: date) -> pd.DataFrame:
+    meses = pd.period_range(end=pd.Period(ref, "M"), periods=12, freq="M")
+    out = pd.DataFrame(index=[str(m) for m in meses], columns=["contratos", "carros", "entregas"], data=0)
+    if not sf.empty:
+        d = pd.to_datetime(sf["data_assinatura"], errors="coerce")
+        q = pd.to_numeric(sf["qtd_veiculos"], errors="coerce").fillna(1)
+        t = pd.DataFrame({"m": d.dt.to_period("M").astype(str), "q": q})
+        t = t[t["m"].isin(out.index)]
+        g = t.groupby("m")["q"].agg(["size", "sum"])
+        out.loc[g.index, "contratos"] = g["size"]
+        out.loc[g.index, "carros"] = g["sum"].astype(int)
+    if not est.empty and "data_entrega" in est.columns and "status" in est.columns:
+        e = est[est["status"].astype(str).str.strip() == "Entregue"]
+        m = e["data_entrega"].dt.to_period("M").astype(str).value_counts()
+        for k, v in m.items():
+            if k in out.index:
+                out.loc[k, "entregas"] = int(v)
+    out = out.astype(int)
+    out["rotulo"] = [f"{MESES[int(i[5:]) - 1]}/{i[2:4]}" + (" (parcial)" if i == str(pd.Period(ref, "M")) else "")
+                     for i in out.index]
+    return out
+
+
+def pivot_fornecedor_prazo(sf: pd.DataFrame, ini, fim) -> pd.DataFrame:
+    if sf.empty:
+        return pd.DataFrame()
+    d = _datas_sf(sf)
+    x = sf[d.notna() if ini is None else (d >= ini) & (d <= fim)].copy()
+    if x.empty:
+        return pd.DataFrame()
+    x["fornecedor"] = x["fornecedor"].replace("", "(sem fornecedor)")
+    x["prazo"] = x["periodo"].replace("", "(vazio)").map(lambda v: f"{v} meses" if str(v).isdigit() else v)
+    x["_q"] = pd.to_numeric(x["qtd_veiculos"], errors="coerce").fillna(1)
+    pv = x.pivot_table(index="fornecedor", columns="prazo", values="_q", aggfunc="sum", fill_value=0).astype(int)
+    pv["Total"] = pv.sum(axis=1)
+    pv = pv.sort_values("Total", ascending=False)
+    return pv.reset_index()
+
+
+def novo_x_renovacao(sd: pd.DataFrame, ini, fim) -> pd.DataFrame:
+    if sd.empty:
+        return pd.DataFrame()
+    d = pd.to_datetime(sd["data_proposta"], errors="coerce").dt.date
+    x = sd[d.notna() if ini is None else (d >= ini) & (d <= fim)].copy()
+    if x.empty:
+        return pd.DataFrame()
+    x["tipo"] = x["tipo_contratacao"].replace("", "(vazio)")
+    x["_st"] = x["status_final"].astype(str).str.upper().str.strip()
+    x["_v"] = _num_br(x["mensalidade"])
+    linhas = []
+    for tipo, g in x.groupby("tipo"):
+        ap = g[g["_st"] == "APROVADO"]
+        linhas.append({"tipo": tipo, "propostas": len(g), "aprovadas": len(ap),
+                       "recusadas": int((g["_st"] == "RECUSADO").sum()),
+                       "taxa_aprov": _pct(len(ap), len(g)),
+                       "mensalidade": ("R$ " + f"{ap['_v'].mean():,.0f}".replace(",", ".")) if ap["_v"].notna().any() else "-"})
+    return pd.DataFrame(linhas).sort_values("propostas", ascending=False).reset_index(drop=True)
+
+
+def ritmo_mes(sf: pd.DataFrame, ini, fim):
+    """(por dia da semana, por semana do mês) para as assinaturas do período."""
+    if sf.empty:
+        return pd.DataFrame(), pd.DataFrame()
+    d = _datas_sf(sf)
+    m = d.notna() if ini is None else (d >= ini) & (d <= fim)
+    x = sf[m].copy()
+    if x.empty:
+        return pd.DataFrame(), pd.DataFrame()
+    dd = pd.to_datetime(d[m])
+    x["_q"] = pd.to_numeric(x["qtd_veiculos"], errors="coerce").fillna(1)
+    a, b = (dd.min().date(), dd.max().date()) if ini is None else (ini, fim)
+    todos = pd.date_range(a, b)
+    ocorr = pd.Series(todos.weekday).value_counts()
+    x["_wd"] = dd.dt.weekday.values
+    sem = x.groupby("_wd").agg(contratos=("_q", "size"), carros=("_q", "sum")).reindex(range(7), fill_value=0)
+    sem["media_dia"] = [sem.loc[i, "contratos"] / max(int(ocorr.get(i, 0)), 1) for i in range(7)]
+    sem.insert(0, "dia", DIAS_SEMANA)
+    sem = sem.reset_index(drop=True)
+    sem["media_dia"] = sem["media_dia"].round(1)
+
+    def faixa(n):
+        return "Dias 1–7" if n <= 7 else ("Dias 8–14" if n <= 14 else ("Dias 15–21" if n <= 21 else "Dia 22 em diante"))
+    x["_sm"] = dd.dt.day.map(faixa).values
+    ordem = ["Dias 1–7", "Dias 8–14", "Dias 15–21", "Dia 22 em diante"]
+    wk = x.groupby("_sm").agg(contratos=("_q", "size"), carros=("_q", "sum")).reindex(ordem, fill_value=0).reset_index()
+    wk = wk.rename(columns={"_sm": "semana"})
+    tot = wk["contratos"].sum()
+    wk["pct"] = wk["contratos"].map(lambda v: f"{v / tot * 100:.0f}%" if tot else "-")
+    wk["carros"] = wk["carros"].astype(int)
+    return sem, wk
+
+
+def tempo_proposta_assinatura(cr: pd.DataFrame, sf: pd.DataFrame, ini, fim, so_pedido: bool) -> pd.DataFrame:
+    """Dias entre a proposta aprovada (Sign & Drive) e a assinatura do contrato (Salesforce)."""
+    if cr.empty or sf.empty:
+        return pd.DataFrame()
+    ok = sf[(sf["pedido_valido"] == "1") & (sf["data_assinatura"] != "")]
+    mapa = ok.sort_values("data_assinatura").drop_duplicates("pedido", keep="last").set_index("pedido")["data_assinatura"].to_dict()
+    ligs = ["Pedido (confirmado)"] if so_pedido else ["Pedido (confirmado)", "CPF/CNPJ (provável)"]
+    x = cr[(cr["status_final"].astype(str).str.upper().str.strip() == "APROVADO") & cr["ligacao"].isin(ligs)].copy()
+    x["_ass"] = pd.to_datetime(x["pedido_salesforce"].map(mapa), errors="coerce")
+    x["_prop"] = pd.to_datetime(x["data_proposta"], errors="coerce")
+    x = x[x["_ass"].notna() & x["_prop"].notna()]
+    if ini is not None:
+        x = x[(x["_prop"].dt.date >= ini) & (x["_prop"].dt.date <= fim)]
+    x["dias"] = (x["_ass"] - x["_prop"]).dt.days
+    return x
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1072,6 +1309,139 @@ def gerar_pdf(sf: pd.DataFrame, sd: pd.DataFrame, est: pd.DataFrame, ref: date) 
         story.append(Spacer(1, 2))
         story.append(df_tab(g, ["fornecedor", "n"], ["Fornecedor", "Linhas"], [7 * cm, 3 * cm], max_linhas=15))
 
+    # 10. Análises complementares
+    story.append(PageBreak())
+    story.append(Paragraph("10. Análises complementares", H2))
+    ref_i = ref
+    conc_p = preparar_conc(sf, est, ref_i)
+    i90, f90, _, _ = intervalo_periodo("Últimos 90 dias", ref_i)
+    i12, f12, _, _ = intervalo_periodo("Últimos 12 meses", ref_i)
+
+    def bloco(titulo, fn):
+        try:
+            itens = fn()
+        except Exception as e_:
+            itens = [Paragraph(f"Não foi possível montar esta análise ({esc(type(e_).__name__)}).", NT)]
+        story.append(Paragraph(f"<b>{esc(titulo)}</b>", TXK))
+        story.append(Spacer(1, 3))
+        story.extend(itens)
+        story.append(Spacer(1, 10))
+
+    def a_sem_entrega():
+        pend = contratos_sem_entrega(conc_p, 15, 180)
+        if pend.empty:
+            return [Paragraph("Nenhum contrato assinado há mais de 15 dias sem entrega.", NT)]
+        fx = faixas_dias(pend["_dias"])
+        it = [tabela(["Indicador", "Valor"],
+                     [["Contratos pendentes", len(pend)], ["Carros", int(pend["_q"].sum())],
+                      ["Há mais de 30 dias", int((pend["_dias"] > 30).sum())],
+                      ["Há mais de 60 dias", int((pend["_dias"] > 60).sum())]], [7 * cm, 3 * cm]),
+              Spacer(1, 4),
+              tabela(["Tempo desde a assinatura", "Contratos"], [[k, int(v)] for k, v in fx.items() if v > 0], [7 * cm, 3 * cm]),
+              Spacer(1, 4)]
+        top = pend.head(15).copy()
+        top["fornecedor"] = top["fornecedor"].replace("", "-")
+        it.append(df_tab(top, ["pedido", "fase", "fornecedor", "proprietario", "data_assinatura", "_dias"],
+                         ["Pedido", "Fase", "Fornecedor", "Vendedor", "Assinatura", "Dias"],
+                         [2.2 * cm, 3.6 * cm, 3 * cm, 4.6 * cm, 2.4 * cm, 1.4 * cm]))
+        it.append(Paragraph("Assinados há 15 a 180 dias sem entrega (fase Entregue no Salesforce ou veículo entregue no estoque). "
+                            "Os 15 mais antigos.", NT))
+        return it
+
+    def a_tempo_entrega():
+        t = tempo_assinatura_entrega(conc_p, i90, f90)
+        t = t[t["dias"] >= 0] if not t.empty else t
+        if t.empty:
+            return [Paragraph("Sem entregas ligadas a contratos nos últimos 90 dias.", NT)]
+        n, md, me, p9 = resumo_dias(t["dias"])
+        it = [tabela(["Entregas", "Média (dias)", "Mediana (dias)", "90% até (dias)"],
+                     [[n, f"{md:.1f}", f"{me:.0f}", f"{p9:.0f}"]], [3 * cm, 3.4 * cm, 3.4 * cm, 3.4 * cm], alinha_dir_a_partir=0),
+              Spacer(1, 4)]
+        g = (t.assign(fornecedor=t["fornecedor"].replace("", "(sem fornecedor)")).groupby("fornecedor")["dias"]
+             .agg(["size", "mean", "median"]).round(1).sort_values("size", ascending=False).reset_index())
+        it.append(df_tab(g, ["fornecedor", "size", "mean", "median"], ["Fornecedor", "Entregas", "Média", "Mediana"],
+                         [6 * cm, 2.6 * cm, 2.6 * cm, 2.6 * cm], max_linhas=12))
+        it.append(Paragraph("Entregas dos últimos 90 dias: dias entre a assinatura (Salesforce) e a entrega (estoque).", NT))
+        return it
+
+    def a_taxa_vendedor():
+        tv = taxa_entrega_vendedor(conc_p, i90, f90)
+        if tv.empty:
+            return [Paragraph("Sem contratos nos últimos 90 dias.", NT)]
+        return [df_tab(tv, ["#", "vendedor", "carros", "entregues", "pendentes", "taxa"],
+                       ["#", "Vendedor", "Carros assinados", "Entregues", "Pendentes", "Taxa"],
+                       [1 * cm, 6.4 * cm, 3 * cm, 2.4 * cm, 2.4 * cm, 2 * cm], max_linhas=30),
+                Paragraph("Contratos assinados nos últimos 90 dias.", NT)]
+
+    def a_evolucao():
+        ev = evolucao_12_meses(sf, est, ref_i)
+        return [df_tab(ev.reset_index(drop=True), ["rotulo", "contratos", "carros", "entregas"],
+                       ["Mês", "Contratos", "Carros", "Entregas"], [5 * cm, 3 * cm, 3 * cm, 3 * cm]),
+                Paragraph("Entregas do estoque. O último mês é parcial.", NT)]
+
+    def a_mix():
+        i5, f5, ia5, fa5 = intervalo_periodo("Mês atual (até o dia)", ref_i)
+        it = []
+        rf = ranking_grupo(sf, "fornecedor", i5, f5, ia5, fa5)
+        if not rf.empty:
+            it.append(df_tab(rf, ["grupo", "contratos", "carros", "pct", "contratos_ant", "variacao"],
+                             ["Fornecedor", "Contratos", "Carros", "%", "Contratos (ant.)", "Variação"],
+                             [5.6 * cm, 2.2 * cm, 2 * cm, 1.8 * cm, 2.8 * cm, 2 * cm], max_linhas=15))
+            it.append(Spacer(1, 4))
+        rp = ranking_grupo(sf, "periodo", i5, f5, ia5, fa5)
+        if not rp.empty:
+            rp["grupo"] = rp["grupo"].map(lambda v: f"{v} meses" if str(v).isdigit() else v)
+            it.append(df_tab(rp, ["grupo", "contratos", "carros", "pct", "contratos_ant", "variacao"],
+                             ["Prazo", "Contratos", "Carros", "%", "Contratos (ant.)", "Variação"],
+                             [5.6 * cm, 2.2 * cm, 2 * cm, 1.8 * cm, 2.8 * cm, 2 * cm]))
+        it.append(Paragraph(f"Contratos assinados em {rot}, comparados com {rot_a}.", NT))
+        return it or [Paragraph("Sem contratos no período.", NT)]
+
+    def a_novo_renov():
+        nr = novo_x_renovacao(sd, None, None)
+        if nr.empty:
+            return [Paragraph("Sem propostas do Sign & Drive.", NT)]
+        return [df_tab(nr, ["tipo", "propostas", "aprovadas", "recusadas", "taxa_aprov", "mensalidade"],
+                       ["Tipo", "Propostas", "Aprovadas", "Recusadas", "% aprovação", "Mensalidade média"],
+                       [3.6 * cm, 2.4 * cm, 2.4 * cm, 2.4 * cm, 2.6 * cm, 3.4 * cm]),
+                Paragraph("Sign & Drive, toda a base.", NT)]
+
+    def a_ritmo():
+        sem, wk = ritmo_mes(sf, i12, f12)
+        if sem.empty:
+            return [Paragraph("Sem contratos no período.", NT)]
+        return [df_tab(sem, ["dia", "contratos", "carros", "media_dia"],
+                       ["Dia da semana", "Contratos", "Carros", "Média por dia"], [4 * cm, 3 * cm, 3 * cm, 3.4 * cm]),
+                Spacer(1, 4),
+                df_tab(wk, ["semana", "contratos", "carros", "pct"],
+                       ["Semana do mês", "Contratos", "Carros", "% dos contratos"], [4 * cm, 3 * cm, 3 * cm, 3.4 * cm]),
+                Paragraph("Contratos assinados nos últimos 12 meses.", NT)]
+
+    def a_prop_ass():
+        if sd.empty:
+            return [Paragraph("Sem relatório do Sign & Drive.", NT)]
+        cr_ = cruzar_signdrive(sd, sf, est)
+        t = tempo_proposta_assinatura(cr_, sf, None, None, True)
+        t = t[t["dias"] >= 0] if not t.empty else t
+        if t.empty:
+            return [Paragraph("Sem propostas aprovadas ligadas a contratos pelo número do pedido.", NT)]
+        n, md, me, p9 = resumo_dias(t["dias"])
+        fx = faixas_dias(t["dias"])
+        return [tabela(["Propostas", "Média (dias)", "Mediana (dias)", "90% até (dias)"],
+                       [[n, f"{md:.1f}", f"{me:.0f}", f"{p9:.0f}"]], [3 * cm, 3.4 * cm, 3.4 * cm, 3.4 * cm], alinha_dir_a_partir=0),
+                Spacer(1, 4),
+                tabela(["Tempo", "Propostas"], [[k, int(v)] for k, v in fx.items() if v > 0], [5 * cm, 3 * cm]),
+                Paragraph("Propostas aprovadas ligadas a contrato pelo número do pedido; dias da proposta até a assinatura.", NT)]
+
+    bloco("10.1 Contratos assinados sem entrega", a_sem_entrega)
+    bloco("10.2 Tempo da assinatura até a entrega", a_tempo_entrega)
+    bloco("10.3 Taxa de entrega por vendedor", a_taxa_vendedor)
+    bloco("10.4 Evolução dos últimos 12 meses", a_evolucao)
+    bloco("10.5 Mix por fornecedor e por prazo de contrato", a_mix)
+    bloco("10.6 Cliente novo x renovação", a_novo_renov)
+    bloco("10.7 Ritmo dentro do mês", a_ritmo)
+    bloco("10.8 Tempo da proposta até a assinatura", a_prop_ass)
+
     def rodape(c, doc):
         c.saveState()
         c.setFont("Helvetica", 7)
@@ -1116,7 +1486,7 @@ def render(pode_editar: bool = False):
             pc2.download_button("⬇️ Baixar PDF", data=dados_pdf, file_name=nome_pdf,
                                 mime="application/pdf", use_container_width=True, key="pb_pdf_dl")
 
-    nomes_abas = ["📊 Indicadores", "📣 Campanhas", "🧮 Propostas S&D", "🔗 Conciliação", "⚠️ Inconsistências"]
+    nomes_abas = ["📊 Indicadores", "📣 Campanhas", "🧮 Propostas S&D", "🔎 Análises", "🔗 Conciliação", "⚠️ Inconsistências"]
     if pode_editar:
         nomes_abas.append("📤 Bases (upload)")
     abas = st.tabs(nomes_abas)
@@ -1412,8 +1782,254 @@ def render(pode_editar: bool = False):
                     st.caption("Mensalidade, prazo e franquia vêm do relatório do Sign & Drive. "
                                "Propostas sem valor de mensalidade ficam fora da média.")
 
-    # ── CONCILIAÇÃO ───────────────────────────────────────────────────────────
+    # ── ANÁLISES ──────────────────────────────────────────────────────────────
     with abas[3]:
+        if sf.empty:
+            st.info("Carregue a base do Salesforce para ver as análises.")
+        else:
+            ref_a = st.session_state.get("pb_ref", _hoje())
+            conc_a = preparar_conc(sf, est, ref_a)
+            if est.empty:
+                st.warning("Estoque indisponível agora: as análises de entrega usam só a fase do Salesforce.")
+            sub = st.tabs(["⏳ Sem entrega", "🚚 Assinatura → entrega", "🎯 Entrega por vendedor",
+                           "📅 12 meses", "🧩 Fornecedor e prazo", "🆕 Novo x renovação",
+                           "📆 Ritmo do mês", "📝 Proposta → assinatura"])
+
+            # 1 · contratos assinados sem entrega
+            with sub[0]:
+                _secao("⏳ Contratos assinados sem entrega")
+                k1, k2, k3 = st.columns(3)
+                min_d = k1.number_input("Assinados há pelo menos (dias)", 0, 365, 15, key="pb_an_min")
+                jan_d = k2.number_input("Ignorar assinados há mais de (dias)", 30, 2000, 180, key="pb_an_jan")
+                forns = sorted([x for x in conc_a["fornecedor"].unique() if x]) if not conc_a.empty else []
+                sel_f = k3.multiselect("Fornecedor", forns, default=forns, key="pb_an_forn")
+                pend = contratos_sem_entrega(conc_a, int(min_d), int(jan_d))
+                if forns and sel_f:
+                    pend = pend[pend["fornecedor"].isin(sel_f) | (pend["fornecedor"] == "")]
+                if pend.empty:
+                    st.success("Nenhum contrato pendente com esses critérios.")
+                else:
+                    m1, m2, m3, m4 = st.columns(4)
+                    m1.metric("Contratos pendentes", len(pend))
+                    m2.metric("Carros", int(pend["_q"].sum()))
+                    m3.metric("Há mais de 30 dias", int((pend["_dias"] > 30).sum()))
+                    m4.metric("Há mais de 60 dias", int((pend["_dias"] > 60).sum()))
+                    a1, a2 = st.columns(2)
+                    with a1:
+                        st.caption("Por tempo desde a assinatura")
+                        st.bar_chart(faixas_dias(pend["_dias"]), color=DOURADO, height=220, sort=False)
+                    with a2:
+                        st.caption("Por fase no Salesforce")
+                        st.dataframe(pend.groupby("fase").agg(contratos=("_q", "size"), carros=("_q", "sum"))
+                                     .sort_values("contratos", ascending=False).reset_index()
+                                     .rename(columns={"fase": "Fase", "contratos": "Contratos", "carros": "Carros"}),
+                                     use_container_width=True, hide_index=True)
+                    det = pend[["pedido", "fase", "fornecedor", "proprietario", "data_assinatura", "_dias", "_q",
+                                "situacao", "status_estoque"]].rename(columns={
+                        "pedido": "Pedido", "fase": "Fase", "fornecedor": "Fornecedor", "proprietario": "Vendedor",
+                        "data_assinatura": "Assinatura", "_dias": "Dias", "_q": "Carros",
+                        "situacao": "Situação", "status_estoque": "Status no estoque"})
+                    st.dataframe(det, use_container_width=True, hide_index=True, height=380)
+                    st.caption("Entregue = fase Entregue no Salesforce ou todos os veículos entregues no estoque (ligação pelo pedido). "
+                               "Pedido vazio ou inválido não liga com o estoque e conta como pendente pela fase.")
+
+            # 2 · tempo assinatura -> entrega
+            with sub[1]:
+                _secao("🚚 Tempo da assinatura até a entrega")
+                per2 = st.selectbox("Entregas feitas em", OPCOES_PERIODO, index=2, key="pb_an_per2")
+                i2, f2, _, _ = intervalo_periodo(per2, ref_a)
+                t2 = tempo_assinatura_entrega(conc_a, i2, f2)
+                neg = int((t2["dias"] < 0).sum()) if not t2.empty else 0
+                if not t2.empty:
+                    t2 = t2[t2["dias"] >= 0]
+                if t2.empty:
+                    st.info("Sem entregas do estoque ligadas a contratos do Salesforce nesse período.")
+                else:
+                    n2, md2, me2, p902 = resumo_dias(t2["dias"])
+                    m1, m2, m3, m4 = st.columns(4)
+                    m1.metric("Entregas analisadas", n2)
+                    m2.metric("Média (dias)", f"{md2:.1f}")
+                    m3.metric("Mediana (dias)", f"{me2:.0f}")
+                    m4.metric("90% entregam em até (dias)", f"{p902:.0f}")
+                    b1, b2 = st.columns(2)
+                    with b1:
+                        st.caption("Distribuição")
+                        st.bar_chart(faixas_dias(t2["dias"]), color=AZUL, height=220, sort=False)
+                    with b2:
+                        st.caption("Por fornecedor")
+                        g = (t2.assign(fornecedor=t2["fornecedor"].replace("", "(sem fornecedor)"))
+                             .groupby("fornecedor")["dias"].agg(["size", "mean", "median"]).round(1)
+                             .sort_values("size", ascending=False).reset_index())
+                        st.dataframe(g.rename(columns={"fornecedor": "Fornecedor", "size": "Entregas",
+                                                       "mean": "Média", "median": "Mediana"}),
+                                     use_container_width=True, hide_index=True, height=260)
+                    with st.expander("Por modelo"):
+                        gm = (t2.assign(modelo=t2["modelo"].fillna("(sem modelo)").astype(str))
+                              .groupby("modelo")["dias"].agg(["size", "mean", "median"]).round(1)
+                              .sort_values("size", ascending=False).head(15).reset_index())
+                        st.dataframe(gm.rename(columns={"modelo": "Modelo", "size": "Entregas", "mean": "Média",
+                                                        "median": "Mediana"}), use_container_width=True, hide_index=True)
+                    st.caption("Dias entre a data de assinatura do contrato (Salesforce) e a data de entrega (estoque), ligados pelo pedido."
+                               + (f" {neg} entrega(s) com entrega antes da assinatura ficaram de fora." if neg else ""))
+
+            # 3 · taxa de entrega por vendedor
+            with sub[2]:
+                _secao("🎯 Taxa de entrega por vendedor")
+                per3 = st.selectbox("Contratos assinados em", OPCOES_PERIODO, index=2, key="pb_an_per3")
+                i3, f3, _, _ = intervalo_periodo(per3, ref_a)
+                tv = taxa_entrega_vendedor(conc_a, i3, f3)
+                if tv.empty:
+                    st.info("Sem contratos assinados no período.")
+                else:
+                    tot_c, tot_e = int(tv["carros"].sum()), int(tv["entregues"].sum())
+                    m1, m2, m3 = st.columns(3)
+                    m1.metric("Carros assinados", tot_c)
+                    m2.metric("Já entregues", tot_e)
+                    m3.metric("Taxa de entrega geral", _pct(tot_e, tot_c))
+                    st.dataframe(tv.rename(columns={"vendedor": "Vendedor", "carros": "Carros assinados",
+                                                    "entregues": "Entregues", "pendentes": "Pendentes",
+                                                    "taxa": "Taxa de entrega"}),
+                                 use_container_width=True, hide_index=True, height=min(80 + 35 * len(tv), 520))
+                    st.caption("Contratos recentes ainda não tiveram tempo de ser entregues; por isso a taxa de períodos curtos "
+                               "tende a ser menor. Para comparar vendedores, prefira os últimos 90 dias ou 12 meses.")
+
+            # 4 · evolução 12 meses
+            with sub[3]:
+                _secao("📅 Evolução dos últimos 12 meses")
+                ev = evolucao_12_meses(sf, est, ref_a)
+                gr = ev.set_index("rotulo")[["contratos", "carros", "entregas"]].rename(
+                    columns={"contratos": "Contratos", "carros": "Carros", "entregas": "Entregas"})
+                st.line_chart(gr, height=300, color=[DOURADO, AZUL, VERDE])
+                tab = ev.reset_index(drop=True)[["rotulo", "contratos", "carros", "entregas"]].copy()
+                tab["var_contratos"] = ["-"] + [var_pct_txt(a, b) for a, b in zip(tab["contratos"][1:], tab["contratos"][:-1])]
+                st.dataframe(tab.rename(columns={"rotulo": "Mês", "contratos": "Contratos", "carros": "Carros",
+                                                 "entregas": "Entregas", "var_contratos": "Contratos vs mês anterior"}),
+                             use_container_width=True, hide_index=True, height=470)
+                st.caption("Entregas vêm do estoque (status Entregue pela data de entrega). O último mês é parcial, "
+                           "então não compare ele direto com um mês fechado.")
+
+            # 5 · fornecedor e prazo
+            with sub[4]:
+                _secao("🧩 Mix por fornecedor e por prazo de contrato")
+                per5 = st.selectbox("Contratos assinados em", OPCOES_PERIODO, key="pb_an_per5")
+                i5, f5, ia5, fa5 = intervalo_periodo(per5, ref_a)
+                x1, x2 = st.columns(2)
+                with x1:
+                    st.markdown("**Fornecedor**")
+                    rf = ranking_grupo(sf, "fornecedor", i5, f5, ia5, fa5)
+                    if rf.empty:
+                        st.info("Sem contratos no período.")
+                    else:
+                        cn = {"grupo": "Fornecedor", "contratos": "Contratos", "carros": "Carros", "pct": "% contratos",
+                              "contratos_ant": "Contratos (anterior)", "variacao": "Variação"}
+                        st.dataframe(rf.rename(columns=cn), use_container_width=True, hide_index=True,
+                                     height=min(80 + 35 * len(rf), 420))
+                with x2:
+                    st.markdown("**Prazo do contrato**")
+                    rp = ranking_grupo(sf, "periodo", i5, f5, ia5, fa5)
+                    if rp.empty:
+                        st.info("Sem contratos no período.")
+                    else:
+                        rp["grupo"] = rp["grupo"].map(lambda v: f"{v} meses" if str(v).isdigit() else v)
+                        cn = {"grupo": "Prazo", "contratos": "Contratos", "carros": "Carros", "pct": "% contratos",
+                              "contratos_ant": "Contratos (anterior)", "variacao": "Variação"}
+                        st.bar_chart(rp.set_index("grupo")["contratos"], color=DOURADO, height=200, sort=False)
+                        st.dataframe(rp.rename(columns=cn), use_container_width=True, hide_index=True)
+                pv = pivot_fornecedor_prazo(sf, i5, f5)
+                if not pv.empty:
+                    st.markdown("**Carros por fornecedor e prazo**")
+                    st.dataframe(pv.rename(columns={"fornecedor": "Fornecedor"}), use_container_width=True, hide_index=True)
+
+            # 6 · novo x renovação
+            with sub[5]:
+                _secao("🆕 Cliente novo x renovação")
+                if sd.empty:
+                    st.info("Essa informação vem do Sign & Drive. Carregue o relatório para ver.")
+                else:
+                    per6 = st.selectbox("Propostas feitas em", OPCOES_PERIODO, index=4, key="pb_an_per6")
+                    i6, f6, _, _ = intervalo_periodo(per6, ref_a)
+                    nr = novo_x_renovacao(sd, i6, f6)
+                    if nr.empty:
+                        st.info("Sem propostas no período.")
+                    else:
+                        cols = st.columns(len(nr))
+                        for col, (_, r) in zip(cols, nr.iterrows()):
+                            col.metric(str(r["tipo"]).title(), f"{r['propostas']} propostas",
+                                       f"{r['aprovadas']} aprovadas ({r['taxa_aprov']})", delta_color="off")
+                        st.dataframe(nr.rename(columns={"tipo": "Tipo", "propostas": "Propostas", "aprovadas": "Aprovadas",
+                                                        "recusadas": "Recusadas", "taxa_aprov": "% aprovação",
+                                                        "mensalidade": "Mensalidade média (aprovadas)"}),
+                                     use_container_width=True, hide_index=True)
+                        st.caption("Vale só para o Sign & Drive: o Salesforce não traz se o cliente é novo ou renovação.")
+
+            # 7 · ritmo do mês
+            with sub[6]:
+                _secao("📆 Ritmo dentro do mês")
+                per7 = st.selectbox("Contratos assinados em", OPCOES_PERIODO, index=3, key="pb_an_per7")
+                i7, f7, _, _ = intervalo_periodo(per7, ref_a)
+                sem, wk = ritmo_mes(sf, i7, f7)
+                if sem.empty:
+                    st.info("Sem contratos no período.")
+                else:
+                    ult = wk.loc[wk["semana"] == "Dia 22 em diante", "contratos"].sum()
+                    tot7 = int(wk["contratos"].sum())
+                    m1, m2, m3 = st.columns(3)
+                    m1.metric("Contratos no período", tot7)
+                    m2.metric("Assinados do dia 22 em diante", _pct(int(ult), tot7))
+                    m3.metric("Melhor dia da semana", sem.loc[sem["media_dia"].idxmax(), "dia"])
+                    y1, y2 = st.columns(2)
+                    with y1:
+                        st.caption("Média de contratos por dia da semana")
+                        st.bar_chart(sem.set_index("dia")["media_dia"], color=AZUL, height=230, sort=False)
+                    with y2:
+                        st.caption("Por semana do mês")
+                        st.bar_chart(wk.set_index("semana")["contratos"], color=DOURADO, height=230, sort=False)
+                    st.dataframe(wk.rename(columns={"semana": "Semana do mês", "contratos": "Contratos",
+                                                    "carros": "Carros", "pct": "% dos contratos"}),
+                                 use_container_width=True, hide_index=True)
+                    st.caption("Com o mês atual, a última faixa fica incompleta. Para ver o padrão, use os últimos 12 meses.")
+
+            # 8 · proposta -> assinatura
+            with sub[7]:
+                _secao("📝 Tempo da proposta até a assinatura")
+                if sd.empty:
+                    st.info("Carregue o relatório do Sign & Drive para ver essa análise.")
+                else:
+                    z1, z2 = st.columns(2)
+                    per8 = z1.selectbox("Propostas feitas em", OPCOES_PERIODO, index=4, key="pb_an_per8")
+                    so_ped = z2.checkbox("Só ligação pelo número do pedido (mais segura)", value=True, key="pb_an_sped")
+                    i8, f8, _, _ = intervalo_periodo(per8, ref_a)
+                    cr8 = cruzar_signdrive(sd, sf, est)
+                    t8 = tempo_proposta_assinatura(cr8, sf, i8, f8, so_ped)
+                    neg8 = int((t8["dias"] < 0).sum()) if not t8.empty else 0
+                    if not t8.empty:
+                        t8 = t8[t8["dias"] >= 0]
+                    if t8.empty:
+                        st.info("Sem propostas aprovadas ligadas a contratos assinados nesse período.")
+                    else:
+                        n8, md8, me8, p98 = resumo_dias(t8["dias"])
+                        m1, m2, m3, m4 = st.columns(4)
+                        m1.metric("Propostas analisadas", n8)
+                        m2.metric("Média (dias)", f"{md8:.1f}")
+                        m3.metric("Mediana (dias)", f"{me8:.0f}")
+                        m4.metric("90% assinam em até (dias)", f"{p98:.0f}")
+                        w1, w2 = st.columns(2)
+                        with w1:
+                            st.caption("Distribuição")
+                            st.bar_chart(faixas_dias(t8["dias"]), color=VERDE, height=220, sort=False)
+                        with w2:
+                            st.caption("Por produto")
+                            gp = (t8.groupby("produto")["dias"].agg(["size", "mean", "median"]).round(1)
+                                  .sort_values("size", ascending=False).reset_index())
+                            st.dataframe(gp.rename(columns={"produto": "Produto", "size": "Propostas",
+                                                            "mean": "Média", "median": "Mediana"}),
+                                         use_container_width=True, hide_index=True)
+                        st.caption("Dias entre a data da proposta (Sign & Drive) e a assinatura do contrato (Salesforce). "
+                                   "Só entram propostas aprovadas que já viraram contrato."
+                                   + (f" {neg8} com assinatura anterior à proposta ficaram de fora." if neg8 else ""))
+
+    # ── CONCILIAÇÃO ───────────────────────────────────────────────────────────
+    with abas[4]:
         if sf.empty:
             st.info("Carregue a base do Salesforce para ver a conciliação.")
         else:
@@ -1460,7 +2076,7 @@ def render(pode_editar: bool = False):
             st.dataframe(tb, use_container_width=True, hide_index=True, height=380)
 
     # ── INCONSISTÊNCIAS ───────────────────────────────────────────────────────
-    with abas[4]:
+    with abas[5]:
         if sf.empty and sd.empty:
             st.info("Nada carregado ainda.")
         if not sf.empty:
@@ -1489,7 +2105,7 @@ def render(pode_editar: bool = False):
 
     # ── UPLOAD ────────────────────────────────────────────────────────────────
     if pode_editar:
-        with abas[5]:
+        with abas[6]:
             _tela_upload(sf, sd, aviso)
 
 
